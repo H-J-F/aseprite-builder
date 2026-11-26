@@ -1,107 +1,99 @@
 name: Build a specified version
+
 on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'the tag(version) of the Aseprite'
+        description: Aseprite release tag
         required: true
+        default: v1.3.18.6
+        type: string
+
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-        build_type: [Release]
-        enable_ui: [on]
-        include:
-          - os: windows-latest
-            build_type: Release
-            enable_ui: on
+    if: github.repository == 'H-J-F/aseprite-builder'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      ASEPRITE_TAG: ${{ inputs.tag_name }}
+
     steps:
+      - name: Validate the official release tag
+        shell: pwsh
+        run: |
+          if ($env:ASEPRITE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[A-Za-z0-9.-]+)?$') {
+            throw 'Enter a published Aseprite release tag, such as v1.3.18.6.'
+          }
+          $release = Invoke-RestMethod "https://api.github.com/repos/aseprite/aseprite/releases/tags/$env:ASEPRITE_TAG"
+          if ($release.draft -or $release.tag_name -cne $env:ASEPRITE_TAG) {
+            throw 'The requested tag does not identify a published Aseprite release.'
+          }
 
-    - name: 获得 Release 的 Body 与仓库名称
-      id: get-content
-      shell: bash
-      run: |
-        body=$(curl -s https://api.github.com/repos/aseprite/aseprite/releases/tags/${{ github.event.inputs.tag_name }} | jq -r '.body')
-        echo "body-content=$(echo $body)" >> $GITHUB_OUTPUT 
-        echo $body
-        GITHUB_REPOSITORY="${{ github.repository }}"
-        REPO_NAME="${GITHUB_REPOSITORY#${{ github.repository_owner }}/}"
-        echo "repo-name=$(echo $REPO_NAME)" >> $GITHUB_OUTPUT 
-        echo $REPO_NAME
+      - name: Check out Aseprite and its submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: aseprite/aseprite
+          ref: refs/tags/${{ inputs.tag_name }}
+          submodules: recursive
+          persist-credentials: false
 
-    - uses: actions/checkout@v3
-      with:
-        repository: 'aseprite/aseprite'
-        submodules: 'recursive'
-        ref: ${{ github.event.inputs.tag_name }}
+      - name: Download the Skia version specified by Aseprite
+        shell: bash
+        run: |
+          skia_url="$(bash laf/misc/skia-url.sh release windows x64)"
+          curl --fail --silent --show-error --location --retry 3 \
+            --ssl-revoke-best-effort --output skia.zip "$skia_url"
+          unzip -q skia.zip -d skia
 
-    - uses: seanmiddleditch/gha-setup-ninja@master
-    - uses: ilammy/msvc-dev-cmd@v1
+      - name: Set up the x64 compiler
+        uses: TheMrMilchmann/setup-msvc-dev@b01428496a7be6ea8716337c299ffccc9fadc0c8 # v4.1.1
+        with:
+          arch: x64
+          sdk: 10.0.26100.0
 
-    - name: 获取 skia 并且生成 Makefile
-      shell: bash
-      run: |
-        if [[ "${{ runner.os }}" == "Windows" ]] ; then
-          export enable_ccache=off
-        else
-          export enable_ccache=on
-        fi
-        curl -L -o skia.zip https://github.com/aseprite/skia/releases/download/m102-861e4743af/Skia-Windows-Release-x64.zip
-        7z x skia.zip -oskia
-        cmake -S . -B build -G Ninja \
-          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-          -DENABLE_UI=${{ matrix.enable_ui }} \
-          -DENABLE_CCACHE=$enable_ccache \
-          -DLAF_BACKEND=skia \
-          -DSKIA_DIR=./skia \
-          -DSKIA_LIBRARY_DIR=./skia/out/Release-x64 \
-          -DSKIA_LIBRARY=./skia/out/Release-x64/skia.lib
+      - name: Build the Windows x64 editor
+        shell: pwsh
+        run: |
+          $skia = (Resolve-Path -LiteralPath skia).Path
+          $skiaLib = Join-Path $skia 'out/Release-x64'
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            -DENABLE_SCRIPTING=ON -DLAF_BACKEND=skia `
+            "-DSKIA_DIR=$skia" "-DSKIA_LIBRARY_DIR=$skiaLib" `
+            "-DSKIA_LIBRARY=$(Join-Path $skiaLib 'skia.lib')"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed.' }
+          cmake --build build --target aseprite
+          if ($LASTEXITCODE -ne 0) { throw 'Aseprite compilation failed.' }
 
-    - name: 编译
-      shell: bash
-      run: |
-        cd build && ninja
-    
-    - name: 获取 "libcrypto-1_1-x64.dll"
-      shell: bash 
-      run: |
-        GITHUB_REPOSITORY="${{ github.repository }}"
-        REPO_NAME="${GITHUB_REPOSITORY#${{ github.repository_owner }}/}"
+      - name: Check the built editor version
+        shell: bash
+        run: |
+          export ASEPRITE_USER_FOLDER="$(cygpath -w "$(mktemp -d)")"
+          version="$(./build/bin/aseprite.exe --version | tr -d '\r')"
+          expected="${ASEPRITE_TAG#v}"
+          printf '%s\n' "$version"
+          case "$version" in
+            "Aseprite $expected"|"Aseprite $expected-x64") ;;
+            *) echo "Expected Aseprite $expected" >&2; exit 1 ;;
+          esac
 
-        curl -L -o D:/a/$REPO_NAME/$REPO_NAME/build/bin/libcrypto-1_1-x64.dll https://github.com/feenkcom/libopenssl/releases/download/v0.5.0/crypto-x86_64-pc-windows-msvc.dll
-    
-    # # 请确保是私有仓库再启用该功能
-    # - name: 上传文件到 artifact
-    #   uses: actions/upload-artifact@v3
-    #   with:
-    #     name: aseprite 
-    #     path: |
-    #       REPO_NAME=${{ steps.get-content.outputs.repo-name }}
-
-    #       D:/a/$REPO_NAME/$REPO_NAME/build/bin/data
-    #       D:/a/$REPO_NAME/$REPO_NAME/build/bin/aseprite.exe
-    #       D:/a/$REPO_NAME/$REPO_NAME/build/bin/libcrypto-1_1-x64.dll
-
-    - name: 打包
-      shell: bash
-      run: |
-        REPO_NAME=${{ steps.get-content.outputs.repo-name }}
-
-        cd D:/a/$REPO_NAME/$REPO_NAME/build/bin/
-        7z a -tzip aseprite.${{ github.event.inputs.tag_name }}.zip data aseprite.exe libcrypto-1_1-x64.dll
-        cp aseprite.${{ github.event.inputs.tag_name }}.zip D:/a/
-
-    - name: 草拟 Release 并且上传文件
-      uses: softprops/action-gh-release@v1
-      with:
-        token: ${{ secrets.GITHUB_TOKEN }}
-        tag_name: ${{ github.event.inputs.tag_name }}
-        name: Aseprite ${{ github.event.inputs.tag_name }}
-        body: ${{ steps.get-content.outputs.body-content }}
-        draft: true # 为了遵守 Aseprite 的 EULA, 取消 draft 前请确保仓库为私有
-        prerelease: false
-        files: |
-          D:/a/aseprite.${{ github.event.inputs.tag_name }}.zip
+      - name: Package files and attach them to a release draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $archiveName = "aseprite-$env:ASEPRITE_TAG-windows-x64.zip"
+          $archive = Join-Path $env:RUNNER_TEMP $archiveName
+          $checksum = "$archive.sha256"
+          Compress-Archive -LiteralPath 'build/bin/aseprite.exe', 'build/bin/data' -DestinationPath $archive
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest *$archiveName" | Set-Content -LiteralPath $checksum -Encoding ascii
+          $releaseTag = "build-$env:ASEPRITE_TAG-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          gh release create $releaseTag $archive $checksum --repo $env:GITHUB_REPOSITORY `
+            --draft --target $env:GITHUB_SHA --title "Aseprite $env:ASEPRITE_TAG Windows x64" `
+            --notes "Personal-use build from the official Aseprite tag $env:ASEPRITE_TAG."
+          if ($LASTEXITCODE -ne 0) { throw 'Uploading the release draft attachments failed.' }
