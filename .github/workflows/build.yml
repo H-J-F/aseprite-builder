@@ -45,6 +45,7 @@ jobs:
       - name: Download the Skia version specified by Aseprite
         shell: bash
         run: |
+          test "$(git describe --tags --exact-match)" = "$ASEPRITE_TAG"
           skia_url="$(bash laf/misc/skia-url.sh release windows x64)"
           curl --fail --silent --show-error --location --retry 3 \
             --ssl-revoke-best-effort --output skia.zip "$skia_url"
@@ -77,8 +78,8 @@ jobs:
           expected="${ASEPRITE_TAG#v}"
           printf '%s\n' "$version"
           case "$version" in
-            "Aseprite $expected"|"Aseprite $expected-x64") ;;
-            *) echo "Expected Aseprite $expected" >&2; exit 1 ;;
+            "Aseprite $expected-dev") ;;
+            *) echo "Expected the source build to report Aseprite $expected-dev" >&2; exit 1 ;;
           esac
 
       - name: Package files and attach them to a release draft
